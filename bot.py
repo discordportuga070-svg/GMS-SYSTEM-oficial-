@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 
 from farm import Farm, load_games
-from quest import Quest, fetch_quests
+from quest import QuestSession, list_quests
 
 try:
     from dotenv import load_dotenv
@@ -42,7 +42,8 @@ HOUSES = {
 sessions = {}
 running = set()
 farms = {}
-quests = {}   # {user_id: Quest}
+quests = {}         # {user_id: QuestSession}  — sessão ativa atual
+quest_lists = {}    # {user_id: list[dict]}     — quests carregadas
 
 FARM_MAX = 5
 # Metas dos botões do painel. Ajuste se os níveis reais forem outros.
@@ -449,28 +450,23 @@ def farm_embed(s):
     return styled(discord.Embed(description="\n".join(lines), color=PURPLE), "Badge Farm")
 
 
-def quest_embed(s):
+def quest_list_embed(s, quest_list: list[dict]):
     uid = s.get("uid")
-    q = quests.get(uid)
+    q   = quests.get(uid)
     lines = [
-        "**[+] Painel Auto Quest:**",
+        "**[+] Auto Quest:**",
         f"> Conta: **{s.get('name', '?')}**",
     ]
     if q:
-        lines.append(f"> Status: **{q.status}**")
-        lines.append(f"> Quests encontradas: **{q.total}**")
-        lines.append(f"> Completadas (sessão): **{q.completed}**")
-        if q.active_quests:
-            lines.append("> Quests atuais:")
-            for item in q.active_quests[:6]:
-                icon = "✅" if item["done"] else ("🔄" if item["enrolled"] else "⏳")
-                label = item["label"][:40]
-                lines.append(f">  {icon} {label}")
-        if q.error:
-            lines.append(f"> Aviso: {q.error}")
+        pct = int(q.progress * 100)
+        lines.append(f"> Em execução: **{q.label}** — {q.status}")
+        lines.append(f"> Progresso: **{pct}%**")
+    if quest_list:
+        lines.append(f"> Quests disponíveis: **{len(quest_list)}**")
+        lines.append("• Clique numa quest abaixo para iniciar")
     else:
-        lines.append("> Status: **parado**")
-    lines.append("• Roda em loop — tenta aceitar e completar toda quest ativa")
+        lines.append("> Nenhuma quest disponível no momento.")
+    lines.append("• Após completar, resgate a recompensa no Discord")
     return styled(discord.Embed(description="\n".join(lines), color=PURPLE), "Auto Quest")
 
 
@@ -493,7 +489,8 @@ async def build_panel(kind, s):
     elif kind == "emojis":
         embed, view = emoji_panel_embed(s), EmojiView()
     elif kind == "quest":
-        embed, view = quest_embed(s), QuestView()
+        ql = quest_lists.get(s.get("uid"), [])
+        embed, view = quest_list_embed(s, ql), QuestView(s, ql)
     else:
         embed, view = clone_panel_embed(s), PanelView()
     return embed, view, with_banner(embed)
@@ -520,6 +517,13 @@ class TokenModal(discord.ui.Modal, title="Configurar token"):
         s["token"] = tk
         s["uid"] = interaction.user.id
         s["name"] = me.get("global_name") or me.get("username", "?")
+        # carrega lista de quests já na abertura do painel
+        if self.kind == "quest":
+            try:
+                ql = await list_quests(tk)
+                quest_lists[interaction.user.id] = ql
+            except Exception:
+                quest_lists[interaction.user.id] = []
         try:
             embed, view, files = await build_panel(self.kind, s)
         except RuntimeError as e:
@@ -539,459 +543,4 @@ class IdModal(discord.ui.Modal):
         await interaction.response.defer()
         s = sessions.get(interaction.user.id)
         if not s:
-            return await interaction.followup.send("Sessão expirada. Clique em Config de novo.", ephemeral=True)
-        sid = self.sid.value.strip()
-        if not sid.isdigit():
-            return await interaction.followup.send("ID inválido.", ephemeral=True)
-        try:
-            async with Api(s["token"]) as api:
-                g = await api.call("GET", f"/guilds/{sid}")
-        except RuntimeError as e:
-            return await interaction.followup.send(f"Não consegui acessar esse servidor: {e}", ephemeral=True)
-        s[self.key] = sid
-        s[self.key + "_name"] = g["name"]
-        if self.kind == "emojis":
-            embed, view = emoji_panel_embed(s), EmojiView()
-        else:
-            embed, view = clone_panel_embed(s), PanelView()
-        files = with_banner(embed)
-        await interaction.edit_original_response(embed=embed, view=view, attachments=files)
-
-
-# ---------- Painéis privados ----------
-
-class PanelView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=1800)
-
-    @discord.ui.button(label="Origem", emoji="📤", style=discord.ButtonStyle.secondary)
-    async def origem(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id not in sessions:
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        await interaction.response.send_modal(IdModal("src"))
-
-    @discord.ui.button(label="Destino", emoji="📥", style=discord.ButtonStyle.secondary)
-    async def destino(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id not in sessions:
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        await interaction.response.send_modal(IdModal("dst"))
-
-    @discord.ui.button(label="Clonar", emoji="🚀", style=discord.ButtonStyle.danger)
-    async def clonar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        s = sessions.get(uid)
-        if not s or not s.get("token"):
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        if not s.get("src") or not s.get("dst"):
-            return await interaction.response.send_message("Defina a origem e o destino primeiro.", ephemeral=True)
-        if s["src"] == s["dst"]:
-            return await interaction.response.send_message("Origem e destino são iguais.", ephemeral=True)
-        if uid in running:
-            return await interaction.response.send_message("Você já tem um clone em andamento.", ephemeral=True)
-
-        running.add(uid)
-        await interaction.response.defer(ephemeral=True)
-        msg = await interaction.followup.send("Iniciando...", ephemeral=True, wait=True)
-
-        async def progress(text):
-            try:
-                await msg.edit(content=text)
-            except discord.HTTPException:
-                pass
-
-        try:
-            roles, chans, errors = await asyncio.wait_for(
-                run_clone(s["token"], s["src"], s["dst"], progress), timeout=1800
-            )
-            text = f"Clone concluído: {roles} cargos e {chans} canais criados."
-            if errors:
-                text += f"\n{len(errors)} avisos:\n" + "\n".join(errors[:10])
-        except asyncio.TimeoutError:
-            text = "Clone interrompido após 30 minutos. Confira o destino e tente de novo."
-        except Exception as e:
-            text = f"Erro: {e}"
-        finally:
-            running.discard(uid)
-            sessions.pop(uid, None)
-        await progress(text[:1900])
-
-
-async def emoji_job(interaction: discord.Interaction):
-    uid = interaction.user.id
-    s = sessions.get(uid)
-    if not s or not s.get("token"):
-        return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-    if not s.get("src") or not s.get("dst"):
-        return await interaction.response.send_message("Defina a origem e o destino primeiro.", ephemeral=True)
-    if s["src"] == s["dst"]:
-        return await interaction.response.send_message("Origem e destino são iguais.", ephemeral=True)
-    if uid in running:
-        return await interaction.response.send_message("Você já tem um clone em andamento.", ephemeral=True)
-
-    running.add(uid)
-    await interaction.response.defer(ephemeral=True)
-    msg = await interaction.followup.send("Iniciando...", ephemeral=True, wait=True)
-
-    async def progress(text):
-        try:
-            await msg.edit(content=text)
-        except discord.HTTPException:
-            pass
-
-    try:
-        done, errors = await asyncio.wait_for(
-            run_emojis(s["token"], s["src"], s["dst"], progress), timeout=1800
-        )
-        text = f"Emojis copiados: {done}."
-        if errors:
-            text += f"\n{len(errors)} avisos:\n" + "\n".join(errors[:10])
-    except asyncio.TimeoutError:
-        text = "Interrompido após 30 minutos. Rode de novo para continuar de onde parou."
-    except Exception as e:
-        text = f"Erro: {e}"
-    finally:
-        running.discard(uid)
-    await progress(text[:1900])
-
-
-class EmojiView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=1800)
-
-    @discord.ui.button(label="Origem", emoji="📤", style=discord.ButtonStyle.secondary, row=0)
-    async def origem(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id not in sessions:
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        await interaction.response.send_modal(IdModal("src", "emojis"))
-
-    @discord.ui.button(label="Destino", emoji="📥", style=discord.ButtonStyle.secondary, row=0)
-    async def destino(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id not in sessions:
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        await interaction.response.send_modal(IdModal("dst", "emojis"))
-
-    @discord.ui.button(label="Copiar emojis", emoji="😀", style=discord.ButtonStyle.primary, row=0)
-    async def copiar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await emoji_job(interaction)
-
-    @discord.ui.button(label="Sair", emoji="🔒", style=discord.ButtonStyle.secondary, row=1)
-    async def sair(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sessions.pop(interaction.user.id, None)
-        await interaction.response.edit_message(content="Token removido da memória.", embed=None, view=None, attachments=[])
-
-
-class HypeView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=1800)
-
-    async def apply(self, interaction: discord.Interaction, house):
-        s = sessions.get(interaction.user.id)
-        if not s or not s.get("token"):
-            return await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-        await interaction.response.defer()
-        try:
-            async with Api(s["token"]) as api:
-                if house:
-                    await api.call("POST", "/hypesquad/online", json={"house_id": house})
-                else:
-                    await api.call("DELETE", "/hypesquad/online")
-                me = await api.call("GET", "/users/@me")
-        except RuntimeError as e:
-            return await interaction.followup.send(f"Erro: {e}", ephemeral=True)
-        embed = hype_panel_embed(me)
-        files = with_banner(embed)
-        await interaction.edit_original_response(embed=embed, view=HypeView(), attachments=files)
-
-    @discord.ui.button(label="Bravery", style=discord.ButtonStyle.primary, row=0)
-    async def bravery(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.apply(interaction, 1)
-
-    @discord.ui.button(label="Brilliance", style=discord.ButtonStyle.danger, row=0)
-    async def brilliance(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.apply(interaction, 2)
-
-    @discord.ui.button(label="Balance", style=discord.ButtonStyle.success, row=0)
-    async def balance(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.apply(interaction, 3)
-
-    @discord.ui.button(label="Remover casa", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1)
-    async def remover(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.apply(interaction, None)
-
-    @discord.ui.button(label="Sair", emoji="🔒", style=discord.ButtonStyle.secondary, row=1)
-    async def sair(self, interaction: discord.Interaction, button: discord.ui.Button):
-        sessions.pop(interaction.user.id, None)
-        await interaction.response.edit_message(content="Token removido da memória.", embed=None, view=None, attachments=[])
-
-
-async def expired(interaction):
-    await interaction.response.send_message("Sessão expirada. Clique em Config.", ephemeral=True)
-
-
-class TierView(discord.ui.View):
-    def __init__(self, which, selected):
-        super().__init__(timeout=1800)
-        tiers = GAME_TIERS if which == "games" else HOUR_TIERS
-        for i, value in enumerate(tiers):
-            label = str(value) if which == "games" else f"{value}h"
-            style = discord.ButtonStyle.success if value == selected else discord.ButtonStyle.secondary
-            btn = discord.ui.Button(label=label, emoji=TIER_EMOJI[i], style=style, row=i // 5)
-            btn.callback = self.pick(which, value)
-            self.add_item(btn)
-        back = discord.ui.Button(label="Voltar", emoji="↩️", style=discord.ButtonStyle.primary, row=2)
-        back.callback = self.back
-        self.add_item(back)
-
-    def pick(self, which, value):
-        async def callback(interaction: discord.Interaction):
-            s = sessions.get(interaction.user.id)
-            if not s:
-                return await expired(interaction)
-            s["games" if which == "games" else "hours"] = value
-            embed = farm_embed(s)
-            files = with_banner(embed)
-            await interaction.response.edit_message(embed=embed, view=FarmView(s.get("mode", "both")), attachments=files)
-        return callback
-
-    async def back(self, interaction: discord.Interaction):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        embed = farm_embed(s)
-        files = with_banner(embed)
-        await interaction.response.edit_message(embed=embed, view=FarmView(s.get("mode", "both")), attachments=files)
-
-
-class FarmView(discord.ui.View):
-    def __init__(self, mode="both"):
-        super().__init__(timeout=1800)
-        self.mode_btn.label = f"Modo: {MODE_NAMES[mode]}"
-        self.games.disabled = mode == "hours"
-        self.hours.disabled = mode == "games"
-
-    async def reload(self, interaction, s):
-        embed = farm_embed(s)
-        files = with_banner(embed)
-        await interaction.edit_original_response(embed=embed, view=FarmView(s.get("mode", "both")), attachments=files)
-
-    async def open_tiers(self, interaction, which):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        embed = tier_embed(which, s)
-        files = with_banner(embed)
-        selected = s.get("games", 100) if which == "games" else s.get("hours", 8000)
-        await interaction.response.edit_message(embed=embed, view=TierView(which, selected), attachments=files)
-
-    @discord.ui.button(label="Modo", emoji="🎯", style=discord.ButtonStyle.primary, row=0)
-    async def mode_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        current = s.get("mode", "both")
-        s["mode"] = MODE_ORDER[(MODE_ORDER.index(current) + 1) % len(MODE_ORDER)]
-        embed = farm_embed(s)
-        files = with_banner(embed)
-        await interaction.response.edit_message(embed=embed, view=FarmView(s["mode"]), attachments=files)
-
-    @discord.ui.button(label="Jogos diferentes", emoji="🎮", style=discord.ButtonStyle.secondary, row=0)
-    async def games(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.open_tiers(interaction, "games")
-
-    @discord.ui.button(label="Horas de jogo", emoji="⚔️", style=discord.ButtonStyle.secondary, row=0)
-    async def hours(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.open_tiers(interaction, "hours")
-
-    @discord.ui.button(label="Iniciar", emoji="🚀", style=discord.ButtonStyle.success, row=1)
-    async def start_farm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        s = sessions.get(uid)
-        if not s:
-            return await expired(interaction)
-        current = farms.get(uid)
-        if current and current.active:
-            return await interaction.response.send_message("O farm já está rodando.", ephemeral=True)
-        if sum(1 for f in farms.values() if f.active) >= FARM_MAX:
-            return await interaction.response.send_message(
-                f"Limite de {FARM_MAX} farms simultâneos atingido.", ephemeral=True)
-        await interaction.response.defer()
-        try:
-            games = await load_games()
-        except Exception as e:
-            return await interaction.followup.send(f"Não consegui carregar a lista de jogos: {e}", ephemeral=True)
-        farm = Farm(s["token"], games, s.get("games", 100), s.get("hours", 8000), s.get("mode", "both"))
-        farms[uid] = farm
-        farm.start()
-        await self.reload(interaction, s)
-
-    @discord.ui.button(label="Parar", emoji="⏹️", style=discord.ButtonStyle.danger, row=1)
-    async def stop_farm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        await interaction.response.defer()
-        f = farms.get(interaction.user.id)
-        if f:
-            f.stop()
-        await self.reload(interaction, s)
-
-    @discord.ui.button(label="Atualizar", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
-    async def update(self, interaction: discord.Interaction, button: discord.ui.Button):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        await interaction.response.defer()
-        await self.reload(interaction, s)
-
-    @discord.ui.button(label="Sair", emoji="🔒", style=discord.ButtonStyle.secondary, row=2)
-    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
-        f = farms.pop(interaction.user.id, None)
-        if f:
-            f.stop()
-        sessions.pop(interaction.user.id, None)
-        await interaction.response.edit_message(
-            content="Farm parado e token removido da memória.", embed=None, view=None, attachments=[])
-
-
-# ---------- Quest View ----------
-
-class QuestView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=1800)
-
-    async def reload(self, interaction: discord.Interaction):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        embed = quest_embed(s)
-        files = with_banner(embed)
-        await interaction.edit_original_response(embed=embed, view=QuestView(), attachments=files)
-
-    @discord.ui.button(label="Iniciar", emoji="🚀", style=discord.ButtonStyle.success, row=0)
-    async def start_quest(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        s = sessions.get(uid)
-        if not s:
-            return await expired(interaction)
-        q = quests.get(uid)
-        if q and q.active:
-            return await interaction.response.send_message("Auto Quest já está rodando.", ephemeral=True)
-        await interaction.response.defer()
-        q = Quest(s["token"])
-        quests[uid] = q
-        q.start()
-        await self.reload(interaction)
-
-    @discord.ui.button(label="Parar", emoji="⏹️", style=discord.ButtonStyle.danger, row=0)
-    async def stop_quest(self, interaction: discord.Interaction, button: discord.ui.Button):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        await interaction.response.defer()
-        q = quests.get(interaction.user.id)
-        if q:
-            q.stop()
-        await self.reload(interaction)
-
-    @discord.ui.button(label="Atualizar", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
-    async def update_quest(self, interaction: discord.Interaction, button: discord.ui.Button):
-        s = sessions.get(interaction.user.id)
-        if not s:
-            return await expired(interaction)
-        await interaction.response.defer()
-        await self.reload(interaction)
-
-    @discord.ui.button(label="Sair", emoji="🔒", style=discord.ButtonStyle.secondary, row=1)
-    async def leave_quest(self, interaction: discord.Interaction, button: discord.ui.Button):
-        q = quests.pop(interaction.user.id, None)
-        if q:
-            q.stop()
-        sessions.pop(interaction.user.id, None)
-        await interaction.response.edit_message(
-            content="Quest parada e token removido da memória.", embed=None, view=None, attachments=[])
-
-
-# ---------- Painel público ----------
-
-class ConfigView(discord.ui.View):
-    def __init__(self, kind):
-        super().__init__(timeout=None)
-        self.kind = kind
-        btn = discord.ui.Button(label="Config", emoji="⚙️", style=discord.ButtonStyle.secondary,
-                                custom_id=f"{kind}:config")
-        btn.callback = self.config
-        self.add_item(btn)
-
-    async def config(self, interaction: discord.Interaction):
-        s = sessions.get(interaction.user.id)
-        if not s or not s.get("token"):
-            return await interaction.response.send_modal(TokenModal(self.kind))
-        await interaction.response.defer(ephemeral=True)
-        try:
-            embed, view, files = await build_panel(self.kind, s)
-        except RuntimeError:
-            sessions.pop(interaction.user.id, None)
-            return await interaction.followup.send("Token expirou. Clique em Config de novo.", ephemeral=True)
-        await interaction.followup.send(embed=embed, view=view, files=files, ephemeral=True)
-
-
-class ClonerBot(discord.Client):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.default())
-        self.tree = app_commands.CommandTree(self)
-
-    async def setup_hook(self):
-        self.add_view(ConfigView("cloner"))
-        self.add_view(ConfigView("emojis"))
-        self.add_view(ConfigView("hype"))
-        self.add_view(ConfigView("farm"))
-        self.add_view(ConfigView("quest"))
-        await self.tree.sync()
-
-    async def on_ready(self):
-        print(f"Online como {self.user} ({self.user.id})", flush=True)
-
-
-bot = ClonerBot()
-
-
-@bot.tree.command(name="painel", description="Publica um painel neste canal")
-@app_commands.describe(tipo="Qual painel publicar")
-@app_commands.choices(tipo=[
-    app_commands.Choice(name="Cloner de servidor", value="cloner"),
-    app_commands.Choice(name="Cloner de emojis", value="emojis"),
-    app_commands.Choice(name="HypeSquad", value="hype"),
-    app_commands.Choice(name="Badge Farm", value="farm"),
-    app_commands.Choice(name="Auto Quest", value="quest"),
-])
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def painel(interaction: discord.Interaction, tipo: app_commands.Choice[str]):
-    embed = public_embed(tipo.value)
-    files = with_banner(embed)
-    await interaction.response.send_message(embed=embed, view=ConfigView(tipo.value), files=files)
-
-
-@bot.tree.command(name="banner", description="Define ou remove o banner dos painéis")
-@app_commands.describe(imagem="Imagem do banner (deixe vazio para remover)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def banner(interaction: discord.Interaction, imagem: Optional[discord.Attachment] = None):
-    if imagem is None:
-        try:
-            os.remove(BANNER_PATH)
-        except OSError:
-            pass
-        return await interaction.response.send_message("Banner removido.", ephemeral=True)
-    if not (imagem.content_type or "").startswith("image/"):
-        return await interaction.response.send_message("Envie um arquivo de imagem.", ephemeral=True)
-    if imagem.size > 8 * 1024 * 1024:
-        return await interaction.response.send_message("Imagem grande demais (máximo 8 MB).", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    with open(BANNER_PATH, "wb") as f:
-        f.write(await imagem.read())
-    await interaction.followup.send("Banner salvo. Use /painel de novo para publicar com ele.", ephemeral=True)
-
-
-if __name__ == "__main__":
-    bot.run(BOT_TOKEN)
+            return await interaction.followup.send("
