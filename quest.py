@@ -1,9 +1,15 @@
 """
 quest.py — GMS SYSTEM
-Auto Quest: busca e completa quests Discord automaticamente via API de usuário.
+Auto Quest: lista, aceita e completa quests Discord via API de usuário.
+
+Endpoints reais (API v10):
+  GET  /quests/@me                        — lista quests disponíveis
+  POST /quests/{id}/enroll                — aceita a quest
+  POST /quests/{id}/heartbeat             — progresso (PLAY_ON_DESKTOP / mini-game)
+  POST /quests/{id}/video-progress        — progresso (WATCH_VIDEO)
 
 Importado por bot.py:
-    from quest import Quest, fetch_quests
+    from quest import QuestSession, list_quests
 """
 
 import asyncio
@@ -12,29 +18,36 @@ from typing import Optional
 
 import aiohttp
 
-API_BASE = "https://discord.com/api/v9"
+API_BASE = "https://discord.com/api/v10"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
 
-# Intervalo entre tentativas de completar quests (segundos)
-POLL_INTERVAL = 60
+# Intervalo entre heartbeats de jogo (segundos)
+HEARTBEAT_INTERVAL = 20
+# Intervalo entre ticks de vídeo (segundos simulados por tick real)
+VIDEO_TICK_INTERVAL = 2
+VIDEO_TICK_STEP     = 5    # segundos de vídeo por tick
 
 
-async def fetch_quests(token: str) -> list[dict]:
-    """
-    Retorna lista de quests ativas da conta.
-    Cada item tem: id, label, config, user_status (progress, completed_at, etc.)
-    """
-    headers = {
-        "Authorization": token,
-        "User-Agent": UA,
+async def _headers(token: str) -> dict:
+    return {
+        "Authorization":    token,
+        "User-Agent":       UA,
+        "Content-Type":     "application/json",
         "X-Discord-Locale": "pt-BR",
     }
-    async with aiohttp.ClientSession(headers=headers) as s:
-        async with s.get(f"{API_BASE}/users/@me/quests") as r:
+
+
+async def list_quests(token: str) -> list[dict]:
+    """
+    Retorna lista de quests disponíveis (ativas + não completadas).
+    Cada item tem: id, config (task_name, task_config), user_status.
+    """
+    async with aiohttp.ClientSession(headers=await _headers(token)) as s:
+        async with s.get(f"{API_BASE}/quests/@me") as r:
             if r.status == 401:
                 raise RuntimeError("Token inválido")
             if r.status != 200:
@@ -43,51 +56,98 @@ async def fetch_quests(token: str) -> list[dict]:
             return data if isinstance(data, list) else []
 
 
-class Quest:
+def _quest_label(q: dict) -> str:
+    cfg = q.get("config") or {}
+    task = cfg.get("task_name", "")
+    name = (
+        cfg.get("messages", {}).get("task_incomplete")
+        or cfg.get("config_version")
+        or task
+        or q.get("id", "quest")
+    )
+    return str(name)
+
+
+def _quest_type(q: dict) -> str:
+    """Detecta tipo: PLAY_ON_DESKTOP | WATCH_VIDEO | STREAM | desconhecido"""
+    cfg = q.get("config") or {}
+    task = cfg.get("task_name", "").upper()
+    if "VIDEO" in task or "WATCH" in task:
+        return "WATCH_VIDEO"
+    if "STREAM" in task:
+        return "STREAM"
+    # padrão: heartbeat de jogo
+    return "PLAY_ON_DESKTOP"
+
+
+def _quest_duration(q: dict) -> int:
+    """Duração necessária em segundos para completar a quest."""
+    cfg = q.get("config") or {}
+    task_cfg = cfg.get("task_config") or {}
+    # campo comum: durations em ms
+    ms = task_cfg.get("duration_ms") or task_cfg.get("video_duration_ms") or 0
+    if ms:
+        return max(1, int(ms) // 1000)
+    # fallback: 30s suficiente para a maioria
+    return 30
+
+
+def _app_id(q: dict) -> Optional[str]:
+    cfg = q.get("config") or {}
+    aid = cfg.get("task_config", {}).get("application_id") or cfg.get("application_id")
+    return str(aid) if aid else None
+
+
+class QuestSession:
     """
-    Monitora e completa quests do usuário continuamente.
+    Executa UMA quest específica.
 
     Estado público lido por bot.py:
-        status       : str   — "parado" | "rodando" | "erro: ..." | "concluído ✅"
-        total        : int   — total de quests encontradas
-        completed    : int   — quantas foram completadas nesta sessão
-        active_quests: list  — lista de quests atuais (nome + status)
-        error        : str?  — última mensagem de erro
-        active       : bool
+        status   : str   — "aguardando" | "rodando" | "concluído ✅" | "erro: ..."
+        progress : float — 0.0 a 1.0
+        active   : bool
     """
 
-    def __init__(self, token: str):
-        self.token = token
+    def __init__(self, token: str, quest: dict):
+        self.token  = token
+        self.quest  = quest
+        self.qid    = quest.get("id") or quest.get("quest_id")
+        self.label  = _quest_label(quest)
+        self.qtype  = _quest_type(quest)
+        self.duration = _quest_duration(quest)
+        self.app_id = _app_id(quest)
 
-        self.status        = "parado"
-        self.total         = 0
-        self.completed     = 0
-        self.active_quests: list[dict] = []
+        self.status   = "aguardando"
+        self.progress = 0.0
+        self.active   = False
         self.error: Optional[str] = None
-        self.active        = False
 
         self._task: Optional[asyncio.Task] = None
-        self._stop_event   = asyncio.Event()
-
-    # ── API pública ───────────────────────────────────────────────────────────
+        self._stop = asyncio.Event()
 
     def start(self):
         if self._task and not self._task.done():
             return
-        self._stop_event.clear()
+        self._stop.clear()
         self.active = True
-        self._task  = asyncio.create_task(self._run(), name=f"quest-{id(self)}")
+        self._task  = asyncio.create_task(self._run(), name=f"quest-{self.qid}")
 
     def stop(self):
-        self._stop_event.set()
-        self.active  = False
-        self.status  = "parado"
-
-    # ── Loop ──────────────────────────────────────────────────────────────────
+        self._stop.set()
+        self.active = False
+        if self.status not in ("concluído ✅",):
+            self.status = "parado"
 
     async def _run(self):
         try:
-            await self._loop()
+            async with aiohttp.ClientSession(headers=await _headers(self.token)) as http:
+                await self._enroll(http)
+                if self.qtype == "WATCH_VIDEO":
+                    await self._do_video(http)
+                else:
+                    await self._do_heartbeat(http)
+                self.status   = "concluído ✅"
+                self.progress = 1.0
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -96,136 +156,79 @@ class Quest:
         finally:
             self.active = False
 
-    async def _loop(self):
-        headers = {
-            "Authorization":    self.token,
-            "User-Agent":       UA,
-            "Content-Type":     "application/json",
-            "X-Discord-Locale": "pt-BR",
-        }
-        async with aiohttp.ClientSession(headers=headers) as http:
-            while not self._stop_event.is_set():
-                self.status = "rodando"
+    # ── Enroll ────────────────────────────────────────────────────────────────
+
+    async def _enroll(self, http):
+        self.status = "aceitando quest..."
+        async with http.post(
+            f"{API_BASE}/quests/{self.qid}/enroll",
+            json={"location": 11},
+        ) as r:
+            if r.status == 429:
+                data = await r.json(content_type=None)
+                await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
+                return await self._enroll(http)
+            # 200/204/400 (já enrolled) — ok, continua
+
+    # ── PLAY_ON_DESKTOP / mini-game ───────────────────────────────────────────
+
+    async def _do_heartbeat(self, http):
+        elapsed = 0
+        total   = self.duration
+        self.status = f"rodando ({self.label})..."
+
+        while elapsed < total and not self._stop.is_set():
+            terminal = (elapsed + HEARTBEAT_INTERVAL) >= total
+            payload: dict = {"terminal": terminal}
+            if self.app_id:
+                payload["stream_key"] = f"play:{self.app_id}:0"
+
+            async with http.post(
+                f"{API_BASE}/quests/{self.qid}/heartbeat",
+                json=payload,
+            ) as r:
+                if r.status == 429:
+                    data = await r.json(content_type=None)
+                    await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
+                    continue
+
+            elapsed          += HEARTBEAT_INTERVAL
+            self.progress     = min(1.0, elapsed / total)
+            pct               = int(self.progress * 100)
+            self.status       = f"rodando {pct}% ({elapsed}s/{total}s)"
+
+            if not terminal:
                 try:
-                    quests = await self._get_quests(http)
-                    self.total         = len(quests)
-                    self.active_quests = self._summarize(quests)
-
-                    for q in quests:
-                        if self._stop_event.is_set():
-                            return
-                        await self._process(http, q)
-
-                except Exception as e:
-                    self.error  = str(e)
-                    self.status = f"erro: {e}"
-
-                try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=POLL_INTERVAL)
+                    await asyncio.wait_for(self._stop.wait(), timeout=HEARTBEAT_INTERVAL)
                 except asyncio.TimeoutError:
                     pass
 
-    async def _get_quests(self, http) -> list[dict]:
-        async with http.get(f"{API_BASE}/users/@me/quests") as r:
-            if r.status == 401:
-                raise RuntimeError("Token inválido ou expirado")
-            if r.status == 429:
-                data = await r.json(content_type=None)
-                await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
-                return await self._get_quests(http)
-            if r.status != 200:
-                raise RuntimeError(f"Quests HTTP {r.status}")
-            data = await r.json(content_type=None)
-            return data if isinstance(data, list) else []
+    # ── WATCH_VIDEO ───────────────────────────────────────────────────────────
 
-    async def _process(self, http, quest: dict):
-        qid    = quest.get("id") or quest.get("quest_id")
-        status = quest.get("user_status") or {}
-        config = quest.get("config") or {}
+    async def _do_video(self, http):
+        elapsed = 0
+        total   = self.duration
+        self.status = f"assistindo vídeo ({self.label})..."
 
-        # label amigável
-        label  = (
-            config.get("messages", {}).get("task_incomplete")
-            or config.get("config_version")
-            or qid
-            or "quest"
-        )
+        while elapsed < total and not self._stop.is_set():
+            elapsed = min(elapsed + VIDEO_TICK_STEP, total)
 
-        # já completa?
-        if status.get("completed_at"):
-            return
+            async with http.post(
+                f"{API_BASE}/quests/{self.qid}/video-progress",
+                json={"timestamp": elapsed},
+            ) as r:
+                if r.status == 429:
+                    data = await r.json(content_type=None)
+                    await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
+                    elapsed -= VIDEO_TICK_STEP
+                    continue
 
-        # aceitar quest se ainda não aceita
-        if not status.get("enrolled_at"):
-            await self._enroll(http, qid)
-            await asyncio.sleep(1)
+            self.progress  = min(1.0, elapsed / total)
+            pct            = int(self.progress * 100)
+            self.status    = f"vídeo {pct}% ({elapsed}s/{total}s)"
 
-        # enviar action de progresso / completar
-        await self._complete(http, qid, label)
-
-    async def _enroll(self, http, quest_id):
-        """Aceita (enrola) a quest."""
-        async with http.put(f"{API_BASE}/quests/{quest_id}/enroll") as r:
-            if r.status == 429:
-                data = await r.json(content_type=None)
-                await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
-                return await self._enroll(http, quest_id)
-            # 200/204 = ok, outros ignoramos silenciosamente
-
-    async def _complete(self, http, quest_id, label: str):
-        """
-        Tenta marcar a quest como completa via POST /users/@me/quests/{id}/actions
-        com o payload padrão do cliente Discord.
-        """
-        payload = {
-            "action": "PROGRESS",
-            "metadata": {},
-        }
-        async with http.post(
-            f"{API_BASE}/users/@me/quests/{quest_id}/actions",
-            json=payload,
-        ) as r:
-            if r.status == 429:
-                data = await r.json(content_type=None)
-                await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
-                return await self._complete(http, quest_id, label)
-            if r.status in (200, 204):
-                self.completed += 1
-                self.status     = f"completou: {label}"
-                return
-            # fallback: tenta CLAIM
-            await self._claim(http, quest_id)
-
-    async def _claim(self, http, quest_id):
-        """Tenta endpoint de claim direto."""
-        async with http.post(
-            f"{API_BASE}/users/@me/quests/{quest_id}/claim",
-            json={},
-        ) as r:
-            if r.status == 429:
-                data = await r.json(content_type=None)
-                await asyncio.sleep(float(data.get("retry_after", 2)) + 0.5)
-                return await self._claim(http, quest_id)
-            if r.status in (200, 204):
-                self.completed += 1
-
-    # ── Helper ────────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _summarize(quests: list[dict]) -> list[dict]:
-        out = []
-        for q in quests:
-            config = q.get("config") or {}
-            status = q.get("user_status") or {}
-            label  = (
-                config.get("messages", {}).get("task_incomplete")
-                or config.get("config_version")
-                or q.get("id")
-                or "quest"
-            )
-            out.append({
-                "label":    str(label),
-                "done":     bool(status.get("completed_at")),
-                "enrolled": bool(status.get("enrolled_at")),
-            })
-        return out
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=VIDEO_TICK_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+        
